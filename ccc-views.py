@@ -10,10 +10,11 @@ Runs on the Pi from cron every 15 minutes, installed as ~/bin/ccc-views.py:
 
 The older a congress, the less often it is checked, see INTERVALS. New ones are picked up by themselves.
 Only changed counts are stored, to spare the SD card.
+
+Sends a Pushover message when a congress had no successful check for a day.
 """
 import csv
 import gzip
-import http.client
 import json
 import os
 import re
@@ -21,17 +22,20 @@ import signal
 import sqlite3
 import sys
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime
 
 URL = "https://api.media.ccc.de/public/conferences"
 CONGRESS = re.compile(r"\d+c3|rc3(-\d+)?")  # not the side events like 37c3-meta
 DB = os.path.expanduser("~/ccc-views/views.db")
+PUSHOVER = os.path.expanduser("~/.config/pushover.env")  # PUSHOVER_TOKEN=... and PUSHOVER_USER=...
 HOUR = 3600
 DAY = 24 * HOUR
 # (time since the last talk, time between checks)
 INTERVALS = [(14 * DAY, HOUR // 4), (60 * DAY, HOUR), (180 * DAY, 6 * HOUR)]
 SLACK = 5 * 60  # cron doesn't start on the exact second
+STALE = DAY + HOUR  # the extra hour gives the daily checks a few retries before the alert
 
 
 def connect():
@@ -43,6 +47,7 @@ def connect():
         CREATE TABLE IF NOT EXISTS run(conference TEXT, time INTEGER, PRIMARY KEY(conference, time)) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS views(guid TEXT, time INTEGER, views INTEGER,
                                          PRIMARY KEY(guid, time)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS alerted(name TEXT PRIMARY KEY);
     """)
     return db
 
@@ -100,25 +105,52 @@ def fetch_conference(db, acronym, now):
     print(f"{acronym}: {len(events)} talks, {len(changed)} changed")
 
 
+def push(title, message):
+    with open(PUSHOVER) as f:
+        env = dict(line.strip().split("=", 1) for line in f if "=" in line)
+    data = {"token": env["PUSHOVER_TOKEN"], "user": env["PUSHOVER_USER"], "title": title, "message": message}
+    with urllib.request.urlopen("https://api.pushover.net/1/messages.json",
+                                urllib.parse.urlencode(data).encode(), timeout=30):
+        pass
+
+
+def alert(db, now):
+    """One message per outage: a name is only reported again after it has recovered."""
+    checks = db.execute(
+        "SELECT acronym, (SELECT max(time) FROM run WHERE conference=acronym) FROM conference"
+        " UNION ALL SELECT 'list of congresses', max(listed) FROM conference").fetchall()
+    stale = {name: last for name, last in checks if last is None or now - last > STALE}
+    alerted = {name for name, in db.execute("SELECT name FROM alerted")}
+    new = [name for name in stale if name not in alerted]
+    if new:
+        lines = [f"{name}: {when(stale[name]) if stale[name] else 'never'}" for name in new]
+        push("ccc-views failed", "\n".join(["Last successful check (journalctl -t ccc-views):", *lines]))
+    if stale.keys() != alerted:
+        with db:
+            db.execute("DELETE FROM alerted")
+            db.executemany("INSERT INTO alerted VALUES(?)", [(name,) for name in stale])
+
+
 def fetch(db):
     """One failing request must not cost the other congresses their data."""
     now = int(time.time())
     failed = False
 
-    def attempt(what, *args):
+    def attempt(name, what, *args):
         nonlocal failed
         try:
             what(db, *args)
-        except (OSError, ValueError, http.client.HTTPException) as e:
-            print(f"{args[0] if len(args) > 1 else 'list'}: {e!r}", file=sys.stderr)
+        except Exception as e:  # anything: a changed API must still get as far as the alert
+            print(f"{name}: {e!r}", file=sys.stderr)
             failed = True
 
-    attempt(fetch_list, now)
+    attempt("list", fetch_list, now)
     for acronym, last_talk, last in db.execute(
             "SELECT acronym, last_talk, (SELECT max(time) FROM run WHERE conference=acronym)"
             " FROM conference ORDER BY last_talk DESC").fetchall():
         if due(last, interval(last_talk, now), now):
-            attempt(fetch_conference, acronym, now)
+            attempt(acronym, fetch_conference, acronym, now)
+    attempt("alert", alert, now)
     if failed:
         sys.exit(1)
 

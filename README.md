@@ -40,3 +40,5 @@ Crontab, off the full quarter hour because that is when everyone else's jobs run
 ```
 
 Cron always starts it every 15 minutes, `fetch` decides what is due. Logs: `journalctl -t ccc-views`.
+
+When a congress, or the list of congresses, had no successful check for a day (25 hours, so the daily checks get a few retries), `fetch` sends one Pushover message per outage. It reads `PUSHOVER_TOKEN=` and `PUSHOVER_USER=` from `~/.config/pushover.env`. It can't report that the Pi itself is down.
