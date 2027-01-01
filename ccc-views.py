@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""Tracks how the view counts of all 40C3 talks on media.ccc.de develop.
+"""Tracks how the view counts of all Chaos Communication Congress talks on media.ccc.de develop.
 
 Runs on the Pi from cron every 15 minutes, installed as ~/bin/ccc-views.py:
 
-  ccc-views.py fetch            save the current view counts (does nothing after END)
-  ccc-views.py report [N]       top N talks with their growth (default 20)
-  ccc-views.py talk WORDS       hourly history of the talks whose title matches
-  ccc-views.py csv              everything as CSV: time,slug,title,views
+  ccc-views.py fetch              save the view counts of every congress that is due
+  ccc-views.py report [CONF] [N]  top N talks with their growth (default: newest congress, 20)
+  ccc-views.py talk WORDS         history of the talks whose title matches, at most one line per hour
+  ccc-views.py csv                everything as CSV: time,conference,slug,title,views
 
+The older a congress, the less often it is checked, see INTERVALS. New ones are picked up by themselves.
 Only changed counts are stored, to spare the SD card.
 """
 import csv
 import gzip
+import http.client
 import json
 import os
+import re
 import signal
 import sqlite3
 import sys
@@ -21,45 +24,103 @@ import time
 import urllib.request
 from datetime import datetime
 
-URL = "https://api.media.ccc.de/public/conferences/40c3"
-END = datetime(2027, 1, 6).astimezone().timestamp()
+URL = "https://api.media.ccc.de/public/conferences"
+CONGRESS = re.compile(r"\d+c3|rc3(-\d+)?")  # not the side events like 37c3-meta
 DB = os.path.expanduser("~/ccc-views/views.db")
 HOUR = 3600
+DAY = 24 * HOUR
+# (time since the last talk, time between checks)
+INTERVALS = [(14 * DAY, HOUR // 4), (60 * DAY, HOUR), (180 * DAY, 6 * HOUR)]
+SLACK = 5 * 60  # cron doesn't start on the exact second
 
 
 def connect():
     os.makedirs(os.path.dirname(DB), exist_ok=True)
     db = sqlite3.connect(DB, timeout=30)
     db.executescript("""
-        CREATE TABLE IF NOT EXISTS talk(guid TEXT PRIMARY KEY, slug TEXT, title TEXT, lang TEXT);
-        CREATE TABLE IF NOT EXISTS run(time INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS conference(acronym TEXT PRIMARY KEY, title TEXT, last_talk INTEGER, listed INTEGER);
+        CREATE TABLE IF NOT EXISTS talk(guid TEXT PRIMARY KEY, conference TEXT, slug TEXT, title TEXT, lang TEXT);
+        CREATE TABLE IF NOT EXISTS run(conference TEXT, time INTEGER, PRIMARY KEY(conference, time)) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS views(guid TEXT, time INTEGER, views INTEGER,
                                          PRIMARY KEY(guid, time)) WITHOUT ROWID;
     """)
     return db
 
 
-def fetch(db):
-    now = int(time.time())
-    if now >= END:
-        return
-    request = urllib.request.Request(URL, headers={"Accept-Encoding": "gzip", "User-Agent": "ccc-views.py"})
+def get(url):
+    request = urllib.request.Request(url, headers={"Accept-Encoding": "gzip", "User-Agent": "ccc-views.py"})
     with urllib.request.urlopen(request, timeout=60) as response:
         body = response.read()
         if response.headers.get("Content-Encoding") == "gzip":
             body = gzip.decompress(body)
-    events = json.loads(body)["events"]
-    last = {guid: views for guid, views, _ in db.execute("SELECT guid, views, max(time) FROM views GROUP BY guid")}
-    changed = [(e["guid"], now, e["view_count"]) for e in events if last.get(e["guid"]) != e["view_count"]]
+    return json.loads(body)
+
+
+def interval(last_talk, now):
+    """Time between checks of a congress."""
+    if last_talk is None:  # announced, but no talks yet
+        return HOUR
+    return next((pause for age, pause in INTERVALS if now - last_talk <= age), DAY)
+
+
+def due(last, pause, now):
+    return last is None or now - last >= pause - SLACK
+
+
+def fetch_list(db, now):
+    """Look for new congresses: daily, hourly in December when the next one shows up."""
+    listed = db.execute("SELECT max(listed) FROM conference").fetchone()[0]
+    if not due(listed, HOUR if time.localtime(now).tm_mon == 12 else DAY, now):
+        return
+    found = [(c["acronym"], c["title"], now) for c in get(URL)["conferences"] if CONGRESS.fullmatch(c["acronym"])]
     with db:
-        db.execute("INSERT INTO run VALUES(?)", (now,))
+        db.executemany(
+            "INSERT INTO conference(acronym, title, listed) VALUES(?,?,?) ON CONFLICT(acronym) DO UPDATE SET"
+            " title=excluded.title, listed=excluded.listed", found)
+
+
+def fetch_conference(db, acronym, now):
+    events = get(f"{URL}/{acronym}")["events"]
+    changed = []
+    for e in events:
+        last = db.execute("SELECT views FROM views WHERE guid=? ORDER BY time DESC LIMIT 1", (e["guid"],)).fetchone()
+        if last is None or last[0] != e["view_count"]:
+            changed.append((e["guid"], now, e["view_count"]))
+    last_talk = max((int(datetime.fromisoformat(e["date"]).timestamp()) for e in events if e["date"]), default=None)
+    with db:
+        db.execute("INSERT INTO run VALUES(?,?)", (acronym, now))
+        db.execute("UPDATE conference SET last_talk=? WHERE acronym=?", (last_talk, acronym))
         db.executemany("INSERT INTO views VALUES(?,?,?)", changed)
         db.executemany(
-            "INSERT INTO talk VALUES(?,?,?,?) ON CONFLICT(guid) DO UPDATE SET"
-            " slug=excluded.slug, title=excluded.title, lang=excluded.lang"
-            " WHERE (slug, title, lang) IS NOT (excluded.slug, excluded.title, excluded.lang)",
-            [(e["guid"], e["slug"], e["title"], e["original_language"]) for e in events])
-    print(f"{len(events)} talks, {len(changed)} changed")
+            "INSERT INTO talk VALUES(?,?,?,?,?) ON CONFLICT(guid) DO UPDATE SET"
+            " conference=excluded.conference, slug=excluded.slug, title=excluded.title, lang=excluded.lang"
+            " WHERE (conference, slug, title, lang)"
+            " IS NOT (excluded.conference, excluded.slug, excluded.title, excluded.lang)",
+            [(e["guid"], acronym, e["slug"], e["title"], e["original_language"]) for e in events])
+    print(f"{acronym}: {len(events)} talks, {len(changed)} changed")
+
+
+def fetch(db):
+    """One failing request must not cost the other congresses their data."""
+    now = int(time.time())
+    failed = False
+
+    def attempt(what, *args):
+        nonlocal failed
+        try:
+            what(db, *args)
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            print(f"{args[0] if len(args) > 1 else 'list'}: {e!r}", file=sys.stderr)
+            failed = True
+
+    attempt(fetch_list, now)
+    for acronym, last_talk, last in db.execute(
+            "SELECT acronym, last_talk, (SELECT max(time) FROM run WHERE conference=acronym)"
+            " FROM conference ORDER BY last_talk DESC").fetchall():
+        if due(last, interval(last_talk, now), now):
+            attempt(fetch_conference, acronym, now)
+    if failed:
+        sys.exit(1)
 
 
 def history(db, guid):
@@ -85,20 +146,25 @@ def spark(points, start, end, width=24):
 
 
 def when(t):
-    return datetime.fromtimestamp(t).strftime("%a %d %b %H:%M")
+    return datetime.fromtimestamp(t).strftime("%a %d %b %Y %H:%M")
 
 
-def report(db, count):
-    start, end, runs = db.execute("SELECT min(time), max(time), count(*) FROM run").fetchone()
+def report(db, conference, count):
+    if conference is None:
+        newest = db.execute("SELECT acronym FROM conference ORDER BY last_talk DESC LIMIT 1").fetchone()
+        conference = newest[0] if newest else ""
+    start, end, runs = db.execute(
+        "SELECT min(time), max(time), count(*) FROM run WHERE conference=?", (conference,)).fetchone()
     if not runs:
-        sys.exit("no data yet")
+        sys.exit(f"no data yet: {conference}")
     rows = []
-    for guid, title, lang in db.execute("SELECT guid, title, lang FROM talk").fetchall():
+    for guid, title, lang in db.execute(
+            "SELECT guid, title, lang FROM talk WHERE conference=?", (conference,)).fetchall():
         points = history(db, guid)
-        rows.append((points[-1][1], at(points, end - 24 * HOUR), points[0][1], spark(points, start, end), lang, title))
+        rows.append((points[-1][1], at(points, end - DAY), points[0][1], spark(points, start, end), lang, title))
     now_rank = sorted(rows, key=lambda r: -r[0])
     day_rank = {id(r): i for i, r in enumerate(sorted(rows, key=lambda r: -r[1]), 1)}
-    print(f"{when(start)} to {when(end)}, {runs} runs, {len(rows)} talks\n")
+    print(f"{conference}: {when(start)} to {when(end)}, {runs} runs, {len(rows)} talks\n")
     print(f"{'#':>3} {'24h':>4} {'views':>7} {'+24h':>6} {'+all':>6}  {'views gained over time':24}  title")
     for i, r in enumerate(now_rank[:count], 1):
         moved = day_rank[id(r)] - i
@@ -106,26 +172,29 @@ def report(db, count):
 
 
 def talk(db, words):
-    end = db.execute("SELECT max(time) FROM run").fetchone()[0]
-    found = db.execute("SELECT guid, title FROM talk WHERE title LIKE ? ORDER BY title", (f"%{words}%",)).fetchall()
+    found = db.execute(
+        "SELECT guid, conference, title, (SELECT max(time) FROM run WHERE run.conference=talk.conference)"
+        " FROM talk WHERE title LIKE ? ORDER BY title", (f"%{words}%",)).fetchall()
     if not found:
         sys.exit(f"no talk matches: {words}")
-    for guid, title in found:
+    for guid, conference, title, end in found:
         points = history(db, guid)
-        print(f"\n{title}")
+        print(f"\n{title} [{conference}]")
         t, before = points[0]
         print(f"  {when(t)} {before:7}")
         while t < end:
             t = min(t + HOUR, end)
             now = at(points, t)
-            print(f"  {when(t)} {now:7} {now - before:+6}")
+            if now != before:
+                print(f"  {when(t)} {now:7} {now - before:+6}")
             before = now
 
 
 def export(db):
     out = csv.writer(sys.stdout)
-    out.writerow(["time", "slug", "title", "views"])
-    for t, *rest in db.execute("SELECT time, slug, title, views FROM views JOIN talk USING(guid) ORDER BY time, slug"):
+    out.writerow(["time", "conference", "slug", "title", "views"])
+    for t, *rest in db.execute(
+            "SELECT time, conference, slug, title, views FROM views JOIN talk USING(guid) ORDER BY time, slug"):
         out.writerow([datetime.fromtimestamp(t).isoformat(), *rest])
 
 
@@ -135,7 +204,8 @@ def main():
     if command == "fetch":
         fetch(connect())
     elif command == "report":
-        report(connect(), int(args[0]) if args else 20)
+        conference = args.pop(0).lower() if args and not args[0].isdigit() else None
+        report(connect(), conference, int(args[0]) if args else 20)
     elif command == "talk" and args:
         talk(connect(), " ".join(args))
     elif command == "csv":
