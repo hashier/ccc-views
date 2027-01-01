@@ -1,8 +1,8 @@
 # ccc-views
 
-Tracks how the view counts of all Chaos Communication Congress talks on [media.ccc.de](https://media.ccc.de/b/congress) develop: every congress with recordings since 17C3, including both rC3s. New ones are picked up by themselves.
+Tracks how the view counts of all Chaos Communication Congress and Camp talks on [media.ccc.de](https://media.ccc.de) develop: every congress with recordings since 17C3, including both rC3s, and every camp since 1999. New ones are picked up by themselves. "Congress" below means camps too.
 
-Stdlib Python only. Data: the public media.ccc.de API. It only knows the current counts, so the history starts when tracking did: 29 Dec 2026 for 40C3, 31 Dec 2026 for the older ones. The counts don't include YouTube.
+Stdlib Python only. Data: the public media.ccc.de API. It only knows the current counts, so the history starts when tracking did: 29 Dec 2026 for 40C3, 31 Dec 2026 for the older congresses, 1 Jan 2027 for the camps. The counts don't include YouTube.
 
 The older a congress, the less often it is checked:
 

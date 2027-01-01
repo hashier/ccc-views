@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tracks how the view counts of all Chaos Communication Congress talks on media.ccc.de develop.
+"""Tracks how the view counts of all Chaos Communication Congress and Camp talks on media.ccc.de develop.
 
 Runs on the Pi from cron every 15 minutes, installed as ~/bin/ccc-views.py:
 
@@ -27,7 +27,7 @@ import urllib.request
 from datetime import datetime
 
 URL = "https://api.media.ccc.de/public/conferences"
-CONGRESS = re.compile(r"\d+c3|rc3(-\d+)?")  # not the side events like 37c3-meta
+CONGRESS = re.compile(r"\d+c3|rc3(-\d+)?|camp\d{4}")  # camps too, but not the side events like 37c3-meta
 DB = os.path.expanduser("~/ccc-views/views.db")
 PUSHOVER = os.path.expanduser("~/.config/pushover.env")  # PUSHOVER_TOKEN=... and PUSHOVER_USER=...
 HOUR = 3600
@@ -73,9 +73,9 @@ def due(last, pause, now):
 
 
 def fetch_list(db, now):
-    """Look for new congresses: daily, hourly in December when the next one shows up."""
+    """Look for new ones: daily, hourly in August (camp) and December (congress) when they show up."""
     listed = db.execute("SELECT max(listed) FROM conference").fetchone()[0]
-    if not due(listed, HOUR if time.localtime(now).tm_mon == 12 else DAY, now):
+    if not due(listed, HOUR if time.localtime(now).tm_mon in (8, 12) else DAY, now):
         return
     found = [(c["acronym"], c["title"], now) for c in get(URL)["conferences"] if CONGRESS.fullmatch(c["acronym"])]
     with db:
@@ -91,7 +91,8 @@ def fetch_conference(db, acronym, now):
         last = db.execute("SELECT views FROM views WHERE guid=? ORDER BY time DESC LIMIT 1", (e["guid"],)).fetchone()
         if last is None or last[0] != e["view_count"]:
             changed.append((e["guid"], now, e["view_count"]))
-    last_talk = max((int(datetime.fromisoformat(e["date"]).timestamp()) for e in events if e["date"]), default=None)
+    dates = [e["date"] or e["release_date"] for e in events]  # the camp1999 talks have no date
+    last_talk = max((int(datetime.fromisoformat(d).timestamp()) for d in dates if d), default=None)
     with db:
         db.execute("INSERT INTO run VALUES(?,?)", (acronym, now))
         db.execute("UPDATE conference SET last_talk=? WHERE acronym=?", (last_talk, acronym))
